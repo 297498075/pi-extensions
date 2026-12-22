@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,9 +27,15 @@ const provider = { providerName: "fixture", baseUrl: "https://api.example/v1", a
 const config = { primaryModel: "image-primary", fallbackModels: ["image-fallback"], outputDir: output };
 const modelsPath = join(agent, "models.json");
 const writeModels = apiKey => writeFileSync(modelsPath, JSON.stringify({ providers: { fixture: { baseUrl: provider.baseUrl, apiKey, models: provider.availableModels.map(id => ({ id })) } } }));
+const transfers = [];
 const tools = new Map(), handlers = new Map(), messages = [], wakeEvents = [], commands = new Map();
 const events = { emit(channel, payload) { wakeEvents.push({ channel, payload }); } };
 mediaGenExtension({
+	async exec(command, args) {
+		transfers.push({ command, args });
+		writeFileSync(args.at(-1), args.at(-2).endsWith(".mp4") ? mp4 : png);
+		return { code: args.at(-2).includes("fail") ? 1 : 0 };
+	},
 	registerCommand(name, command) { commands.set(name, command); },
 	getAllTools: () => [{ name: "mcp__magpie__call_tool" }],
 	registerTool(tool) { tools.set(tool.name, tool); },
@@ -504,7 +510,7 @@ try {
 	writeFileSync(join(cwd, "media-gen.json"), JSON.stringify({
 		mcp: { instances: ["gflow01", "gflow02"] },
 		image: { backend: "mcp", mcp: { aspect: "16:9" } },
-		video: { backend: "mcp", mcp: { model: "veo_fast", maxCredits: 10 } },
+		video: { backend: "mcp", mcp: { maxCredits: 10 } },
 	}));
 	const catalogFixture = {
 		image: { models: [{ name: "BELUGA", aliases: ["nano3"], ref_cap: 14 }] },
@@ -531,6 +537,7 @@ try {
 	assert.equal(flowCalls[1].arguments.initial_frame, "asset-id");
 	assert.equal(flowCalls[1].arguments.mode, "i2v");
 	assert.equal(flowCalls[1].arguments.max_credits, 10);
+	assert.equal(flowCalls[1].arguments.model, "omni_1_2_flash");
 	await flow("generate_image", { prompt: "fixture", instance: "gflow02", model: "nano2", aspect: "9:16", image: ["asset-id"] });
 	assert.equal(flowCalls[2].arguments.aspect, "9:16");
 	assert.equal(flowCalls[2].arguments.model, "nano2");
@@ -550,6 +557,16 @@ try {
 	assert.equal(flowCalls[6].name, "gflow01__gflow_list_models");
 	assert.match(modelReport.content[0].text, /BELUGA \/ nano3/);
 	assert.match(modelReport.content[0].text, /4\/6\/8 秒/);
+	assert.match(modelReport.content[0].text, /视频 · 扩展默认 omni_1_2_flash/);
+	const failedTask = { status: "failed", error: { exit_code: 11, retryable: false, detail: "no duration control offering 4s" } };
+	const failedVideo = await flow("generate_video", { prompt: "fixture", model: "veo_3_1_lite" }, {
+		...flowCtx, async executeTool(_, input) {
+			assert.equal(input.arguments.model, "veo_3_1_lite");
+			return { isError: false, result: { content: [], structuredContent: { structuredContent: failedTask } } };
+		},
+	});
+	assert.equal(failedVideo.isError, true);
+	assert.match(failedVideo.content[0].text, /video\.mcp\.duration/);
 	const rpcCalls = [];
 	globalThis.fetch = async (_url, init) => {
 		if (init.method === "GET") return new Response(null, { status: 405 });
@@ -559,7 +576,8 @@ try {
 		if (rpc.method === "tools/call") {
 			rpcCalls.push(rpc.params.arguments);
 			const data = rpc.params.arguments.name.endsWith("list_models") ? catalogFixture :
-				rpc.params.arguments.name.includes("generate_") ? { path: "/fixture/output" } : { credits: 17, windows: [], generations: [] };
+				rpc.params.arguments.name.endsWith("generate_video") ? failedTask :
+				rpc.params.arguments.name.includes("generate_") ? { status: "completed", files: ["/data/outputs/images/2026-12-22/test.png"] } : { credits: 17, windows: [], generations: [] };
 			result = { content: [{ type: "text", text: JSON.stringify(data) }] };
 		}
 		return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
@@ -573,16 +591,54 @@ try {
 	assert.equal(rpcCalls[3].name, "gflow02__gflow_list_models");
 	assert.match(shown, /veo-fast/);
 	const runMedia = commands.get("media-gen").handler;
+	const mapping = { host: "test-host", root: "/srv/account/outputs" };
+	writeFileSync(join(agent, "media-gen.json"), JSON.stringify({ scp: { gflow01: mapping, gflow02: mapping } }));
 	await runMedia("image 夕阳 海岸", commandCtx);
-	assert.match(shown, /fixture\/output/);
+	assert.match(shown, /已保存/);
+	assert.equal(transfers[0].command, "scp");
+	assert.equal(transfers[0].args.at(-2), "test-host:/srv/account/outputs/images/2026-12-22/test.png");
+	assert.deepEqual(readFileSync(transfers[0].args.at(-1).slice(0, -5)), png);
 	assert.equal(rpcCalls[4].arguments.prompt, "夕阳 海岸");
 	assert.equal(rpcCalls[4].arguments.model, "nano3");
 	await runMedia("video 镜头推进", commandCtx);
 	assert.equal(rpcCalls[5].arguments.mode, "t2v");
+	assert.equal(rpcCalls[5].arguments.model, "omni_1_2_flash");
+	assert.match(shown, /video\.mcp\.duration/);
 	assert.equal(rpcCalls[5].arguments.max_credits, 10);
 	await runMedia("image", commandCtx);
 	await runMedia("image cancelled", { ...commandCtx, hasUI: false });
 	assert.equal(rpcCalls.length, 6);
+	assert.equal(transfers.length, 1);
+	const downloaded = await flow("generate_video", { prompt: "fixture" }, {
+		...flowCtx, async executeTool() {
+			const files = ["test.mp4", "../evil.mp4", "fail.mp4"].map(f => "/data/outputs/videos/2026-12-22/" + f);
+			return { isError: false, result: { content: [], structuredContent: { structuredContent: { status: "completed", files } } } };
+		},
+	});
+	assert.equal(transfers.length, 3);
+	assert.equal(downloaded.details.files.length, 1);
+	assert.deepEqual(readFileSync(downloaded.details.files[0]), mp4);
+	assert.match(downloaded.content[0].text, /本机下载失败/);
+	assert.ok(!readdirSync(join(cwd, ".pi/media")).some(name => name.endsWith(".part")));
+
+	// A Pi-managed Git checkout has no devDependencies or auto-installed peers.
+	const { getPackageDir } = await import("@earendil-works/pi-coding-agent");
+	const { createExtensionRuntime, loadExtensions } = await import(pathToFileURL(join(getPackageDir(), "dist/core/extensions/loader.js")).href);
+	const isolated = join(root, "git-install", "extensions");
+	for (const file of ["media-gen.ts", "lib/media-flow.ts", "lib/status-modal.ts", "lib/pi-web.ts", "lib/tool-exposure.ts"]) {
+		cpSync(new URL("../extensions/" + file, import.meta.url), join(isolated, file));
+	}
+	const runtime = createExtensionRuntime();
+	runtime.getAllTools = () => [{ name: "mcp__magpie__call_tool" }];
+	const loaded = await loadExtensions([join(isolated, "media-gen.ts")], cwd, undefined, runtime);
+	assert.deepEqual(loaded.errors, []);
+	const isolatedModels = loaded.extensions[0].commands.get("media-models");
+	await isolatedModels.handler("gflow02", commandCtx);
+	assert.match(shown, /veo-fast/);
+	assert.equal(rpcCalls[6].name, "gflow02__gflow_list_models");
+	await isolatedModels.handler("gflow99", commandCtx);
+	assert.match(shown, /实例未配置/);
+	assert.equal(rpcCalls.length, 7);
 	console.log("✓ Magpie generation, approval, usage, partial failures and HTTP command fixtures");
 	assert.equal(messages.length, 4);
 	console.log("✓ 10-minute deadline, automatic timeout failure, lifecycle cancellation and preflight errors");

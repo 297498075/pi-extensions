@@ -1,11 +1,15 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import * as nodeModule from "node:module";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { GenerateImageParams, GenerateVideoParams } from "../media-gen.ts";
 import { showStatusModal } from "./status-modal.ts";
 
 const defaultImageModel = "nano3";
+const defaultVideoModel = "omni_1_2_flash";
 const gateway = "mcp__magpie__call_tool";
 export const reachesMagpie = () => [gateway];
 const instanceSchema = Type.String({ pattern: "^gflow[0-9]+$", description: "Configured GFlow instance, e.g. gflow01." });
@@ -43,7 +47,21 @@ function request(id: string, action: string, args: object) {
 	return { name: `${id}__gflow_${action}`, arguments: args };
 }
 
-export function createFlowGenerator() {
+type OutputPath = (cwd: string, kind: "image" | "video", extension: string) => string;
+
+// Never accept an SSH destination from project configuration or from a tool response.
+function downloadSource(dir: string, id: string) {
+	const file = join(dir, "media-gen.json");
+	if (!existsSync(file)) return;
+	const source = JSON.parse(readFileSync(file, "utf8")).scp?.[id];
+	if (!source) return;
+	const { host, root } = source;
+	if (typeof host !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(host)
+		|| typeof root !== "string" || !/^(\/[a-zA-Z0-9_-]+)+$/.test(root)) throw new Error("Invalid global GFlow SCP mapping");
+	return { host, root };
+}
+
+export function createFlowGenerator(pi: ExtensionAPI, dir: () => string, outputPath: OutputPath) {
 	let cursor = 0;
 	async function prepare(ctx: ExtensionContext, signal: AbortSignal | undefined, kind: "image" | "video", options: FlowOptions,
 		params: GenerateImageParams | GenerateVideoParams, images: string[], derivedAspect?: string) {
@@ -56,7 +74,7 @@ export function createFlowGenerator() {
 		if (!Number.isInteger(count) || count < 1 || count > 4) throw new Error("MCP count must be 1–4.");
 		const video = kind === "video";
 		const args = {
-			prompt: params.prompt, profile: options.profile ?? "default", model: params.model ?? options.model ?? (video ? undefined : defaultImageModel),
+			prompt: params.prompt, profile: options.profile ?? "default", model: params.model ?? options.model ?? (video ? defaultVideoModel : defaultImageModel),
 			aspect: params.aspect ?? (params.width || params.height ? derivedAspect : options.aspect),
 			resolution: params.resolution ?? options.resolution, count, wait: true,
 			...(video ? { mode: images.length ? "i2v" : "t2v", initial_frame: images[0], duration: options.duration, max_credits: options.maxCredits }
@@ -64,23 +82,85 @@ export function createFlowGenerator() {
 		};
 		const summary = [id, args.profile, args.model ?? "默认模型", "× " + count, args.aspect ?? "默认比例", args.resolution ?? "默认分辨率"].map(label).join(" · ");
 		if (video && [options.duration, options.maxCredits].some(n => n !== undefined && (!Number.isInteger(n) || n < 0))) throw new Error("Invalid GFlow duration or maxCredits.");
+		const source = downloadSource(dir(), id);
+		const transfer = source ? `\n生成后通过 SCP 从 ${source.host} 下载到本机。` : "";
 		const cap = video ? `\n时长：${options.duration ?? "默认"} · 积分上限：${options.maxCredits ?? "未设置"}` : "";
-		if (!ctx.hasUI || !await ctx.ui.confirm(`GFlow ${video ? "视频" : "图片"}生成`, `${summary}${cap}\n将向 Magpie 发送提示词和 ${images.length} 个参考路径，可能扣费。确认提交？`, { signal })) {
+		if (!ctx.hasUI || !await ctx.ui.confirm(`GFlow ${video ? "视频" : "图片"}生成`, `${summary}${cap}${transfer}\n将向 Magpie 发送提示词和 ${images.length} 个参考路径，可能扣费。确认提交？`, { signal })) {
 			throw new ApprovalDeclined("GFlow generation requires interactive confirmation. Not submitted.");
 		}
 		signal?.throwIfAborted();
-		return { id, input: request(id, `generate_${kind}`, args) };
+		return { id, source, input: request(id, `generate_${kind}`, args) };
+	}
+	async function finish(cwd: string, kind: "image" | "video", source: ReturnType<typeof downloadSource>,
+		response: unknown, failed: boolean, signal?: AbortSignal) {
+		const files: string[] = [];
+		const data = generationData(response);
+		if (failed || data.status === "failed" || data.isError) {
+			return { files, failed: true, message: generationFailure(data) + "请先检查任务，不要直接重试。" };
+		}
+		if (!source) return { files, failed: false, message: "服务端结果（未下载到本机）" };
+		const paths = Array.isArray(data.files) ? data.files : [];
+		if (data.status !== "completed" || !paths.length || paths.length > 4) {
+			return { files, failed: false, message: "未收到可下载的已完成文件列表，请先检查服务端任务。" };
+		}
+		const lines: string[] = [];
+		for (const path of paths) {
+			let temp: string | undefined;
+			try {
+				const match = typeof path === "string" && /^\/data\/outputs\/(images|videos)\/(\d{4}-\d{2}-\d{2})\/([a-zA-Z0-9_-]+)\.(jpg|jpeg|png|webp|mp4|webm)$/.exec(path);
+				if (!match || match[1] !== kind + "s" || /^(mp4|webm)$/.test(match[4]) !== (kind === "video")) throw new Error();
+				const local = outputPath(cwd, kind, match[4]);
+				temp = local + ".part";
+				const remote = source.host + ":" + source.root + path.slice("/data/outputs".length);
+				const result = await pi.exec("scp", ["-q", "-B", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10", remote, temp],
+					{ cwd: dir(), timeout: 300000, signal });
+				if (result.code !== 0 || !statSync(temp).size) throw new Error();
+				renameSync(temp, local);
+				files.push(local);
+				lines.push("已保存：" + local);
+			} catch {
+				if (temp) {
+					try { rmSync(temp, { force: true }); } catch { /* Do not mask the completed remote job. */ }
+				}
+				lines.push("服务端已生成，本机下载失败。请检查路径、SCP 和 SSH 权限，不要重新生成。");
+			}
+		}
+		return { files, failed: false, message: lines.join("\n") };
 	}
 	async function generate(ctx: ExtensionToolContext, signal: AbortSignal | undefined, kind: "image" | "video", options: FlowOptions,
 		params: GenerateImageParams | GenerateVideoParams, images: string[], derivedAspect: string) {
-		const { id, input } = await prepare(ctx, signal, kind, options, params, images, derivedAspect);
-		const { result, isError } = await ctx.executeTool(gateway, input, { signal });
+		const { id, input, source } = await prepare(ctx, signal, kind, options, params, images, derivedAspect);
+		const { result, isError: toolError } = await ctx.executeTool(gateway, input, { signal });
+		const done = await finish(ctx.cwd, kind, source, result.structuredContent ?? result, toolError, signal);
 		return {
-			content: [{ type: "text" as const, text: `${id}: GFlow server paths, not local downloads.${isError ? " Check status before resubmitting." : ""}` }, ...result.content],
-			details: { backend: "mcp", instance: id, kind }, isError,
+			content: [{ type: "text" as const, text: `${id}: ${done.message}` }, ...result.content],
+			details: { backend: "mcp", instance: id, kind, files: done.files }, isError: done.failed,
 		};
 	}
-	return { prepare, generate };
+	return { prepare, generate, finish };
+}
+
+function generationData(response: unknown): Record<string, unknown> {
+	try {
+		const payload = record(response);
+		const data = payload.structuredContent ? record(payload.structuredContent) : payload;
+		if (!data.status && Array.isArray(data.content)) return record(JSON.parse(String(record(data.content[0]).text)));
+		return data;
+	} catch {
+		return {};
+	}
+}
+
+// A failed worker task can arrive inside a successful MCP response.
+function generationFailure(data: Record<string, unknown>): string {
+	const error = data.error && typeof data.error === "object" && !Array.isArray(data.error) ? record(data.error) : {};
+	const code = error.exit_code_legacy ?? error.exit_code;
+	if (code === 11 && typeof error.detail === "string" && error.detail.includes("no duration control")) {
+		return "当前账号和模型不提供所选时长（11）。请移除 video.mcp.duration 使用默认时长，或更换模型。";
+	}
+	if (code === 11) return "GFlow 配置或输入错误（11），请核对实例、模型和参数。";
+	if (code === 45) return "GFlow 无法读取报价或报价超出积分上限（45）。";
+	return "GFlow 生成失败。";
 }
 
 class ApprovalDeclined extends Error {}
@@ -134,15 +214,42 @@ async function usage(query: Query, options: FlowOptions, instance?: string, week
 	return { reports, lines };
 }
 
+class CommandError extends Error {}
+
+// Pi skips peer installs for Git packages and its loader does not alias the standalone MCP client.
+async function loadMcpClient(): Promise<typeof import("@earendil-works/pi-mcp")> {
+	try {
+		return await import("@earendil-works/pi-mcp");
+	} catch {
+		try {
+			const manifest = nodeModule.findPackageJSON("@earendil-works/pi-mcp", join(getPackageDir(), "package.json"));
+			if (!manifest) throw new Error();
+			const { main } = JSON.parse(readFileSync(manifest, "utf8"));
+			return await import(pathToFileURL(join(dirname(manifest), main)).href);
+		} catch {
+			throw new CommandError("无法加载 @earendil-works/pi-mcp。请检查 Pi 安装，或为扩展安装此依赖（主机回退需要 Node 22.14+）。");
+		}
+	}
+}
+
 // Command contexts cannot execute nested tools. Use only the global HTTP endpoint, never a project URL or shell credentials.
 async function withMagpie<T>(dir: string, resolveEnv: (s: string) => string, run: (query: Query) => Promise<T>, timeoutMs = 60000) {
-	const server = JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8")).mcpServers.magpie;
-	if (!server.url || server.enabled === false || server.auth || server.oauth) throw new Error();
-	const headers = Object.fromEntries(Object.entries(server.headers ?? {}).map(([k, v]) => [k, resolveEnv(String(v))]));
-	const { McpClient, StreamableHttpTransport } = await import("@earendil-works/pi-mcp");
+	let url: string;
+	let headers: Record<string, string>;
+	try {
+		const server = JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8")).mcpServers.magpie;
+		if (!server.url || server.enabled === false || server.auth || server.oauth) throw new Error();
+		url = server.url;
+		headers = Object.fromEntries(Object.entries(server.headers ?? {}).map(([k, v]) => [k, resolveEnv(String(v))]));
+	} catch {
+		throw new CommandError("全局 mcp.json 中的 Magpie HTTP 配置不可用，请检查地址、启用状态和请求头环境变量。");
+	}
+	const { McpClient, StreamableHttpTransport } = await loadMcpClient();
 	const client = new McpClient({ name: "media-gen", version: "1", requestTimeoutMs: timeoutMs });
 	try {
-		await client.connect(new StreamableHttpTransport({ url: server.url, headers }));
+		await client.connect(new StreamableHttpTransport({ url, headers })).catch(() => {
+			throw new CommandError("Magpie 连接失败，请检查网络和认证配置。");
+		});
 		return await run(input => client.callTool("call_tool", input));
 	} finally {
 		await client.close();
@@ -156,7 +263,7 @@ async function models(query: Query, options: FlowOptions, instance?: string) {
 	for (const kind of ["image", "video"] as const) {
 		const group = record(catalog[kind]);
 		if (!Array.isArray(group.models)) throw new Error("Invalid GFlow model list");
-		lines.push("", kind === "image" ? `图片 · 扩展默认 ${defaultImageModel}` : "视频");
+		lines.push("", kind === "image" ? `图片 · 扩展默认 ${defaultImageModel}` : `视频 · 扩展默认 ${defaultVideoModel}`);
 		for (const item of group.models) {
 			const m = record(item);
 			const names = [label(m.name), ...(Array.isArray(m.aliases) ? m.aliases.map(label) : [])];
@@ -195,10 +302,13 @@ export function registerFlow(pi: ExtensionAPI, config: (cwd: string, kind?: "ima
 		async handler(args, ctx) {
 			let lines: string[];
 			try {
-				lines = connected() ? (await withMagpie(dir(), resolveEnv, query =>
-					models(query, config(ctx.cwd), args.trim() || undefined))).lines : offline;
-			} catch {
-				lines = ["无法读取模型目录，请检查实例名和全局 Magpie 连接。用法：/media-models [gflow01]"];
+				const options = config(ctx.cwd);
+				const id = args.trim() || undefined;
+				const allowed = instances(options);
+				if (id && !allowed.includes(id)) lines = ["实例未配置。可选：" + allowed.join("、")];
+				else lines = connected() ? (await withMagpie(dir(), resolveEnv, query => models(query, options, id))).lines : offline;
+			} catch (err) {
+				lines = [err instanceof CommandError ? err.message : "读取模型目录失败，请检查 media-gen.json 和 GFlow 实例的 list_models 服务。"];
 			}
 			await showStatusModal(ctx, "GFlow · 可配置模型", lines);
 		},
@@ -213,7 +323,7 @@ export function registerFlow(pi: ExtensionAPI, config: (cwd: string, kind?: "ima
 			let lines: string[];
 			let submitted = false;
 			try {
-				const { id, input } = await generator.prepare(ctx, undefined, kind, config(ctx.cwd, kind), { prompt: match[2] }, []);
+				const { id, input, source } = await generator.prepare(ctx, undefined, kind, config(ctx.cwd, kind), { prompt: match[2] }, []);
 				const response = record(await withMagpie(dir(), resolveEnv, query => {
 					submitted = true;
 					return query(input);
@@ -221,10 +331,11 @@ export function registerFlow(pi: ExtensionAPI, config: (cwd: string, kind?: "ima
 				const blocks = Array.isArray(response.content) ? response.content : [];
 				const output = blocks.filter(b => b.type === "text").map(b => b.text).join("\n")
 					|| JSON.stringify(response.structuredContent ?? {});
-				lines = [`${id} · ${response.isError ? "生成报错，重试前请检查任务" : "服务端结果（未下载到本机）"}`,
+				const done = await generator.finish(ctx.cwd, kind, source, response, !!response.isError);
+				lines = [`${id} · ${done.message}`,
 					...output.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "").split("\n")];
 			} catch (err) {
-				lines = [err instanceof ApprovalDeclined ? "未确认，未提交。" : submitted
+				lines = [err instanceof CommandError ? err.message : err instanceof ApprovalDeclined ? "未确认，未提交。" : submitted
 					? "未收到完整结果。可能已扣费，请先检查服务端任务，不要直接重试。" : "未提交，请检查生成配置和 Magpie 连接。"];
 			}
 			await showStatusModal(ctx, "GFlow · 生成", lines);
@@ -250,7 +361,7 @@ export function registerFlow(pi: ExtensionAPI, config: (cwd: string, kind?: "ima
 				if (extra || !/^([1-9]|[1-4]\d|5[0-2])$/.test(n)) throw new Error();
 				if (!connected()) lines = offline;
 				else lines = await withMagpie(dir(), resolveEnv, query => usage(query, options, id, Number(n))).then(r => r.lines,
-					() => ["无法连接 Magpie。请检查全局 mcp.json 的 HTTP 配置和 pi-mcp 依赖。"]);
+					err => [err instanceof CommandError ? err.message : "无法读取 Magpie 用量。"]);
 			} catch {
 				lines = ["请检查 media-gen.json 和参数。用法：/media-usage [all|gflow01] [1–52]"];
 			}

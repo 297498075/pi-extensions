@@ -507,17 +507,18 @@ Pi 启用名为 `magpie` 的 MCP 服务后，执行 `/reload`。原有 HTTP 配�
 {
   "mcp": { "instances": ["gflow01", "gflow02", "gflow03"], "strategy": "round-robin", "profile": "default" },
   "image": { "backend": "mcp", "mcp": { "model": "nano3", "aspect": "16:9", "count": 1 } },
-  "video": { "backend": "mcp", "mcp": { "model": "veo_fast", "aspect": "9:16", "maxCredits": 20 } }
+  "video": { "backend": "mcp", "mcp": { "model": "omni_1_2_flash", "aspect": "9:16", "maxCredits": 20 } }
 }
 ```
 
 - 图片、视频可独立选择后端。纯 MCP 不需要 `models.json`。按既有规则读取首个匹配的配置文件；调用参数优先于分项 `mcp`、文件顶层 `mcp` 和服务默认值。默认轮询上述三个实例；`strategy: "first"` 固定首个。可临时指定 `instance`、`model`、`aspect`、`resolution`、`count`（1–4）；显式宽高可推导比例。视频可在配置中设 `duration`（秒）、`maxCredits`（积分上限，示例非报价）。
 - 生成经 Pi 的 `mcp__magpie__call_tool` 发送提示词与参考信息，可能打开浏览器并扣费。必须交互确认；同步等待，不走 HTTP 异步队列、回退或扩展自动重试。超时不代表未扣费，先检查服务端。适当增大 Pi 的 MCP 超时。HTTP 专属图片选项不可混用。
-- `image` 传 GFlow 可见的路径或可用资产 ID（视频作为首帧）；关联操作指定同一实例。文件保存在 GFlow 服务端，返回路径不代表本机已下载，HTTP 的 `outputDir` 不适用。
-- GFlow 图片默认 `nano3`，可通过 `image.mcp.model` 或调用参数 `model` 覆盖；原 HTTP 默认模型不变。用 `/media-models`、`/media-models gflow02` 或 `media_models({ instance: "gflow02" })` 查服务端模型名称、别名、参考图上限、可选时长和下线日期，默认查首个实例。目录可能来自缓存或静态数据，不保证当前账号可用。
+- `image` 传 GFlow 可见的路径或可用资产 ID（视频作为首帧）；关联操作指定同一实例。默认只返回服务端路径。可在**全局** `~/.pi/agent/media-gen.json` 顶层添加 `"scp": { "gflow01": { "host": "flow-host", "root": "/srv/flow/01/outputs" } }`，每个实例分别设置 SSH 别名和对应容器 `/data/outputs` 的宿主机绝对目录（各级目录仅字母、数字、下划线、短横线）。项目不能指定 SSH 目标。需预先配置本机 OpenSSH 非交互登录、主机密钥和文件读取权限。
+- 开启后，工具和命令都会在生成确认中提示下载；成功后用系统 `scp` 严格校验主机密钥，按实例取回 `/data/outputs/{images,videos}/YYYY-MM-DD/文件名` 下的常规图片或视频，保存到对应 `image.outputDir` / `video.outputDir`（默认 `.pi/media`）。只自动下载本次生成结果，不删除远程文件。下载失败仍保留服务端结果，不要重新生成。
+- GFlow 图片默认 `nano3`，视频默认 `omni_1_2_flash`，可通过 `image.mcp.model`、`video.mcp.model` 或调用参数 `model` 覆盖；原 HTTP 默认模型不变。用 `/media-models`、`/media-models gflow02` 或 `media_models({ instance: "gflow02" })` 查服务端模型名称、别名、参考图上限、可选时长和下线日期，默认查首个实例。目录可能来自缓存或静态数据，不保证当前账号可用。
 - 直接输入 `/media-gen image 窗边晒太阳的橘猫` 或 `/media-gen video 海浪拍打礁石，镜头缓慢推进`。这条命令始终走 GFlow，使用对应分项的 MCP 默认参数，不调用聊天模型；交互确认后才发送提示词，等待最多 10 分钟。结果显示服务端返回内容。
 - `/media-usage` 查全部实例，`/media-usage gflow01 2` 查指定实例近两周；工具为 `media_usage({ instance, weeks })`，默认 1 周，范围 1–52。分别展示 Flow 积分、24 小时本地图片窗口、实例级本地生成记录；本地记录不是官方剩余配额。余额查询可能访问 Flow 或启动浏览器。
-- 命令没有嵌套工具上下文，仅在 Pi 已注册 Magpie 时用 peer 依赖 `@earendil-works/pi-mcp` 短暂连接全局 agent 目录 `mcp.json` 的 `mcpServers.magpie`（HTTP URL 和 headers，支持环境引用，不执行命令），不使用项目端点。命令直连不经过 Pi 嵌套工具权限检查；OAuth、stdio 或其他连接方式请用对应工具，它们复用 Pi 会话。
+- 命令没有嵌套工具上下文，仅在 Pi 已注册 Magpie 时用 peer 依赖 `@earendil-works/pi-mcp` 短暂连接全局 agent 目录 `mcp.json` 的 `mcpServers.magpie`（HTTP URL 和 headers，支持环境引用，不执行命令），不使用项目端点。Git 安装若没有本地 `pi-mcp`，在 Node 22.14+ 下自动从 Pi 主程序的依赖目录加载。命令直连不经过 Pi 嵌套工具权限检查；OAuth、stdio 或其他连接方式请用对应工具，它们复用 Pi 会话。
 
 ### HTTP 后端核心亮点
 - **直观参数，按需扩展**：面向 LLM 提供符合直觉的标准参数（`prompt`, `image`, `width`, `height`），去除了死板的 `aspectRatio` 枚举与多余的 `duration` 参数，由扩展内部自动推导最匹配的标准比例（`1:1`, `16:9`, `9:16`, `4:3`, `3:4`, `21:9`）以及上游所需的分辨率。

@@ -1188,7 +1188,8 @@ async function loadBackgroundWorkRegistration(): Promise<(provider: ImageBackgro
 
 export default function mediaGenExtension(pi: ExtensionAPI): void {
 	deferTools(pi, ["generate_image", "generate_video", "image_job_status", "media_usage", "media_models"]);
-	const flow = createFlowGenerator();
+	const flow = createFlowGenerator(pi, agentDir, (cwd, kind, ext) =>
+		getMediaOutputPath(kind === "image" ? "images" : "videos", ext, loadMediaGenConfigFile(cwd)?.config[kind]?.outputDir, cwd));
 	registerFlow(pi, (cwd, kind) => {
 		const config = loadMediaGenConfigFile(cwd)?.config;
 		if (kind) return { ...config?.mcp, ...config?.[kind]?.mcp };
@@ -1262,7 +1263,7 @@ export default function mediaGenExtension(pi: ExtensionAPI): void {
 		name: "generate_image",
 		label: "Generate Image",
 		description:
-			"Generate or edit an image. GFlow MCP waits for confirmation and returns server paths synchronously; use MCP-visible paths or asset IDs. HTTP by default starts a background job and returns its ID immediately, not an image path. Completion or failure is delivered automatically to the Agent; use image_job_status for an on-demand status/result lookup, not busy-polling or resubmission. Use async:false to wait for the final result. Uses a 10-minute total deadline, automatic aspect ratio and configured fallback models.",
+			"Generate or edit an image. GFlow MCP waits for confirmation and returns server paths and any configured SCP downloads synchronously; use MCP-visible paths or asset IDs. HTTP by default starts a background job and returns its ID immediately, not an image path. Completion or failure is delivered automatically to the Agent; use image_job_status for an on-demand status/result lookup, not busy-polling or resubmission. Use async:false to wait for the final result. Uses a 10-minute total deadline, automatic aspect ratio and configured fallback models.",
 		parameters: GenerateImageSchema,
 		reachesTools: reachesMagpie,
 		exposure: "deferred",
@@ -1421,7 +1422,7 @@ export default function mediaGenExtension(pi: ExtensionAPI): void {
 		name: "generate_video",
 		label: "Generate Video",
 		description:
-			"Generate dynamic video clips from text descriptions (Text-to-Video) or animate a reference image / first frame (Image-to-Video). GFlow MCP uses server-visible first frames and returns server paths after confirmation. HTTP supports configured fallback models.",
+			"Generate dynamic video clips from text descriptions (Text-to-Video) or animate a reference image / first frame (Image-to-Video). GFlow MCP uses server-visible first frames and returns server paths and any configured SCP downloads after confirmation. HTTP supports configured fallback models.",
 		parameters: GenerateVideoSchema,
 		reachesTools: reachesMagpie,
 		exposure: "deferred",
