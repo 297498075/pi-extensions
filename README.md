@@ -48,7 +48,7 @@ pi --extension ./extensions/example.ts
 
 ## 工具曝光与上下文成本
 
-Pi 每个请求都会带上所有已声明工具的 JSON Schema。低频但 schema 较大的工具（`generate_image`、`generate_video`、`image_job_status`、`timer_schedule`、`timer_cancel`、`timer_list`、`listary_search`、`ask_user_question`、`get_user_answer`、`wait_user_answer`）以 `exposure: "deferred"` 注册：schema 不进请求，模型先用 `tool_search` 搜索，匹配到的工具在下一个请求才会声明。实测这 10 个工具约占 11 KB schema（≈2.7K token）。图片保留窗口工具 `image_pager_set_keep` 也按相同方式加载。
+Pi 每个请求都会带上所有已声明工具的 JSON Schema。低频但 schema 较大的工具（`generate_image`、`generate_video`、`image_job_status`、`media_usage`、`media_models`、`timer_schedule`、`timer_cancel`、`timer_list`、`listary_search`、`ask_user_question`、`get_user_answer`、`wait_user_answer`）以 `exposure: "deferred"` 注册：schema 不进请求，模型先用 `tool_search` 搜索，匹配到的工具在下一个请求才会声明。图片保留窗口工具 `image_pager_set_keep` 也按相同方式加载。
 
 `extensions/lib/tool-exposure.ts` 的 `deferTools(pi, [...])` 依赖 Pi 1.2.0 起由 `pi.getAllTools()` 暴露的 `reachesTools` 元数据，并会在 `session_start` 时确保 `tool_search` 处于激活状态，因此无需额外配置即可生效；`deferred` 工具同时仍可被 `codemode` 脚本直接调用。若当前会话里没有任何可搜索工具（例如显式 `--tools` 允许清单排除了 `tool_search`），则改为激活这些工具本身，避免它们变成不可达。
 
@@ -497,9 +497,29 @@ Ctrl+Shift+T      # 快速呼出/关闭任务树弹窗
 
 ## Media Gen (Image & Video Generation)
 
-`extensions/media-gen.ts` 为 LLM 提供轻量、高可用、开箱即用的多模态多媒体生成套件，包含 `generate_image`、`generate_video` 两个生成工具，以及异步生图查询工具 `image_job_status`：
+`extensions/media-gen.ts` 为 LLM 提供轻量、高可用、开箱即用的多模态多媒体生成套件，包含 `generate_image`、`generate_video` 两个生成工具，以及异步生图查询工具 `image_job_status` 和额度查询工具 `media_usage`。
 
-### 核心亮点
+### Magpie / GFlow（可选）
+
+Pi 启用名为 `magpie` 的 MCP 服务后，执行 `/reload`。原有 HTTP 配置无需修改；单次生成指定 `backend: "mcp"` 即可改用 GFlow。要默认使用 GFlow，在项目或全局 `media-gen.json` 中配置，例如：
+
+```json
+{
+  "mcp": { "instances": ["gflow01", "gflow02", "gflow03"], "strategy": "round-robin", "profile": "default" },
+  "image": { "backend": "mcp", "mcp": { "model": "nano3", "aspect": "16:9", "count": 1 } },
+  "video": { "backend": "mcp", "mcp": { "model": "veo_fast", "aspect": "9:16", "maxCredits": 20 } }
+}
+```
+
+- 图片、视频可独立选择后端。纯 MCP 不需要 `models.json`。按既有规则读取首个匹配的配置文件；调用参数优先于分项 `mcp`、文件顶层 `mcp` 和服务默认值。默认轮询上述三个实例；`strategy: "first"` 固定首个。可临时指定 `instance`、`model`、`aspect`、`resolution`、`count`（1–4）；显式宽高可推导比例。视频可在配置中设 `duration`（秒）、`maxCredits`（积分上限，示例非报价）。
+- 生成经 Pi 的 `mcp__magpie__call_tool` 发送提示词与参考信息，可能打开浏览器并扣费。必须交互确认；同步等待，不走 HTTP 异步队列、回退或扩展自动重试。超时不代表未扣费，先检查服务端。适当增大 Pi 的 MCP 超时。HTTP 专属图片选项不可混用。
+- `image` 传 GFlow 可见的路径或可用资产 ID（视频作为首帧）；关联操作指定同一实例。文件保存在 GFlow 服务端，返回路径不代表本机已下载，HTTP 的 `outputDir` 不适用。
+- GFlow 图片默认 `nano3`，可通过 `image.mcp.model` 或调用参数 `model` 覆盖；原 HTTP 默认模型不变。用 `/media-models`、`/media-models gflow02` 或 `media_models({ instance: "gflow02" })` 查服务端模型名称、别名、参考图上限、可选时长和下线日期，默认查首个实例。目录可能来自缓存或静态数据，不保证当前账号可用。
+- 直接输入 `/media-gen image 窗边晒太阳的橘猫` 或 `/media-gen video 海浪拍打礁石，镜头缓慢推进`。这条命令始终走 GFlow，使用对应分项的 MCP 默认参数，不调用聊天模型；交互确认后才发送提示词，等待最多 10 分钟。结果显示服务端返回内容。
+- `/media-usage` 查全部实例，`/media-usage gflow01 2` 查指定实例近两周；工具为 `media_usage({ instance, weeks })`，默认 1 周，范围 1–52。分别展示 Flow 积分、24 小时本地图片窗口、实例级本地生成记录；本地记录不是官方剩余配额。余额查询可能访问 Flow 或启动浏览器。
+- 命令没有嵌套工具上下文，仅在 Pi 已注册 Magpie 时用 peer 依赖 `@earendil-works/pi-mcp` 短暂连接全局 agent 目录 `mcp.json` 的 `mcpServers.magpie`（HTTP URL 和 headers，支持环境引用，不执行命令），不使用项目端点。命令直连不经过 Pi 嵌套工具权限检查；OAuth、stdio 或其他连接方式请用对应工具，它们复用 Pi 会话。
+
+### HTTP 后端核心亮点
 - **直观参数，按需扩展**：面向 LLM 提供符合直觉的标准参数（`prompt`, `image`, `width`, `height`），去除了死板的 `aspectRatio` 枚举与多余的 `duration` 参数，由扩展内部自动推导最匹配的标准比例（`1:1`, `16:9`, `9:16`, `4:3`, `3:4`, `21:9`）以及上游所需的分辨率。
 - **显式配置**：按会话 `ctx.cwd` 查找 `media-gen.json`、`.pi/media-gen.json`，然后回退到 `${PI_CODING_AGENT_DIR}/media-gen.json`（未设置时为 `~/.pi/agent`）。provider 从同一 agent 目录的 `models.json` 解析，支持 `$NAME` / `${NAME}` 环境引用；不执行 `!command` 凭据命令。
 - **显式图片端点**：`image.apiMode` 默认为 `"images"`，文生图只请求 `/images/generations`，参考图只请求 `/images/edits`，失败不会自动探测聊天接口。只有明确支持聊天生图的模型才配置 `"chat"`，这时直接使用 `/chat/completions`，同样不自动换端点。

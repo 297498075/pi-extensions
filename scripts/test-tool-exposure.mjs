@@ -12,7 +12,7 @@ const extensions = [
 	{ name: "image-pager", load: imagePager, tools: ["image_pager_set_keep"] },
 	{ name: "listary", load: listary, tools: ["listary_search"] },
 	{ name: "timer", load: timer, tools: ["timer_schedule", "timer_cancel", "timer_list"] },
-	{ name: "media-gen", load: mediaGen, tools: ["image_job_status", "generate_image", "generate_video"] },
+	{ name: "media-gen", load: mediaGen, tools: ["image_job_status", "generate_image", "generate_video", "media_usage", "media_models"] },
 	{ name: "ask-user", load: askUser, tools: ["get_user_answer", "wait_user_answer", "ask_user_question"] },
 ];
 const deferredTools = extensions.flatMap((entry) => entry.tools);

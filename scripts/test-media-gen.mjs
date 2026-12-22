@@ -27,9 +27,11 @@ const provider = { providerName: "fixture", baseUrl: "https://api.example/v1", a
 const config = { primaryModel: "image-primary", fallbackModels: ["image-fallback"], outputDir: output };
 const modelsPath = join(agent, "models.json");
 const writeModels = apiKey => writeFileSync(modelsPath, JSON.stringify({ providers: { fixture: { baseUrl: provider.baseUrl, apiKey, models: provider.availableModels.map(id => ({ id })) } } }));
-const tools = new Map(), handlers = new Map(), messages = [], wakeEvents = [];
+const tools = new Map(), handlers = new Map(), messages = [], wakeEvents = [], commands = new Map();
 const events = { emit(channel, payload) { wakeEvents.push({ channel, payload }); } };
 mediaGenExtension({
+	registerCommand(name, command) { commands.set(name, command); },
+	getAllTools: () => [{ name: "mcp__magpie__call_tool" }],
 	registerTool(tool) { tools.set(tool.name, tool); },
 	on(event, handler) { handlers.set(event, handler); },
 	events,
@@ -442,6 +444,7 @@ try {
 	// A failed automatic notification must not lose a completed result or trigger retries.
 	const deliveryTools = new Map(), deliveryHandlers = new Map(), deliveryErrors = [];
 	mediaGenExtension({
+		registerCommand() {},
 		registerTool(tool) { deliveryTools.set(tool.name, tool); },
 		on(event, handler) { deliveryHandlers.set(event, handler); },
 		events,
@@ -496,6 +499,91 @@ try {
 	writeFileSync(join(cwd, "media-gen.json"), "invalid json");
 	assert.equal((await imageTool.execute("bad-config", { prompt: "test" }, undefined, undefined, ctx)).isError, true);
 	assert.equal(preflightRequests, 0);
+
+	// Synthetic Magpie fixtures. No live MCP endpoint or paid request.
+	writeFileSync(join(cwd, "media-gen.json"), JSON.stringify({
+		mcp: { instances: ["gflow01", "gflow02"] },
+		image: { backend: "mcp", mcp: { aspect: "16:9" } },
+		video: { backend: "mcp", mcp: { model: "veo_fast", maxCredits: 10 } },
+	}));
+	const catalogFixture = {
+		image: { models: [{ name: "BELUGA", aliases: ["nano3"], ref_cap: 14 }] },
+		video: { models: [{ name: "veo_3_1_fast", aliases: ["veo-fast"], durations: [4, 6, 8] }] },
+	};
+	const flowCalls = [];
+	const flowCtx = { ...ctx, hasUI: true, ui: { confirm: async () => true },
+		async executeTool(name, input) {
+			assert.equal(name, "mcp__magpie__call_tool");
+			flowCalls.push(input);
+			if (input.name.endsWith("usage_stats")) return { isError: true };
+			const data = input.name.endsWith("list_models") ? catalogFixture : input.name.endsWith("credits") ? { credits: 42, email: "private" } : { windows: [] };
+			return { isError: false, result: { content: [{ type: "text", text: "fixture" }], structuredContent: { structuredContent: data } } };
+		},
+	};
+	const flow = (name, params, context = flowCtx) => tools.get(name).execute("fixture", params, undefined, undefined, context);
+	assert.equal((await flow("generate_image", { prompt: "fixture" })).details.instance, "gflow01");
+	assert.equal(flowCalls[0].name, "gflow01__gflow_generate_image");
+	assert.equal(flowCalls[0].arguments.model, "nano3");
+	assert.equal(flowCalls[0].arguments.aspect, "16:9");
+	assert.equal(flowCalls[0].arguments.wait, true);
+	await flow("generate_video", { prompt: "fixture", image: "asset-id" });
+	assert.equal(flowCalls[1].name, "gflow02__gflow_generate_video");
+	assert.equal(flowCalls[1].arguments.initial_frame, "asset-id");
+	assert.equal(flowCalls[1].arguments.mode, "i2v");
+	assert.equal(flowCalls[1].arguments.max_credits, 10);
+	await flow("generate_image", { prompt: "fixture", instance: "gflow02", model: "nano2", aspect: "9:16", image: ["asset-id"] });
+	assert.equal(flowCalls[2].arguments.aspect, "9:16");
+	assert.equal(flowCalls[2].arguments.model, "nano2");
+	assert.deepEqual(flowCalls[2].arguments.reference_images, ["asset-id"]);
+	await assert.rejects(flow("generate_video", { prompt: "fixture" }, { ...flowCtx, hasUI: false }), /confirmation/);
+	await assert.rejects(flow("generate_image", { prompt: "fixture", instance: "gflow03" }), /not in/);
+	assert.equal(flowCalls.length, 3);
+	const report = await flow("media_usage", { instance: "gflow02", weeks: 2 });
+	assert.equal(flowCalls.length, 6);
+	assert.equal(flowCalls[5].arguments.weeks, 2);
+	assert.equal(report.details.reports[0].failed, 1);
+	assert.match(report.content[0].text, /积分余额：42/);
+	assert.doesNotMatch(JSON.stringify(report), /private/);
+
+	writeFileSync(join(agent, "mcp.json"), JSON.stringify({ mcpServers: { magpie: { url: "https://fixture.invalid/mcp" } } }));
+	const modelReport = await flow("media_models", {});
+	assert.equal(flowCalls[6].name, "gflow01__gflow_list_models");
+	assert.match(modelReport.content[0].text, /BELUGA \/ nano3/);
+	assert.match(modelReport.content[0].text, /4\/6\/8 秒/);
+	const rpcCalls = [];
+	globalThis.fetch = async (_url, init) => {
+		if (init.method === "GET") return new Response(null, { status: 405 });
+		const rpc = JSON.parse(init.body);
+		if (!rpc.id && rpc.id !== 0) return new Response(null, { status: 202 });
+		let result = { protocolVersion: rpc.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } };
+		if (rpc.method === "tools/call") {
+			rpcCalls.push(rpc.params.arguments);
+			const data = rpc.params.arguments.name.endsWith("list_models") ? catalogFixture :
+				rpc.params.arguments.name.includes("generate_") ? { path: "/fixture/output" } : { credits: 17, windows: [], generations: [] };
+			result = { content: [{ type: "text", text: JSON.stringify(data) }] };
+		}
+		return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+	};
+	let shown;
+	await commands.get("media-usage").handler("gflow01 2", { cwd, hasUI: false, ui: { notify(text) { shown = text; } } });
+	assert.match(shown, /积分余额：17/);
+	assert.equal(rpcCalls.length, 3);
+	const commandCtx = { cwd, hasUI: true, ui: { confirm: async () => true, notify(text) { shown = text; } } };
+	await commands.get("media-models").handler("gflow02", commandCtx);
+	assert.equal(rpcCalls[3].name, "gflow02__gflow_list_models");
+	assert.match(shown, /veo-fast/);
+	const runMedia = commands.get("media-gen").handler;
+	await runMedia("image 夕阳 海岸", commandCtx);
+	assert.match(shown, /fixture\/output/);
+	assert.equal(rpcCalls[4].arguments.prompt, "夕阳 海岸");
+	assert.equal(rpcCalls[4].arguments.model, "nano3");
+	await runMedia("video 镜头推进", commandCtx);
+	assert.equal(rpcCalls[5].arguments.mode, "t2v");
+	assert.equal(rpcCalls[5].arguments.max_credits, 10);
+	await runMedia("image", commandCtx);
+	await runMedia("image cancelled", { ...commandCtx, hasUI: false });
+	assert.equal(rpcCalls.length, 6);
+	console.log("✓ Magpie generation, approval, usage, partial failures and HTTP command fixtures");
 	assert.equal(messages.length, 4);
 	console.log("✓ 10-minute deadline, automatic timeout failure, lifecycle cancellation and preflight errors");
 } finally {

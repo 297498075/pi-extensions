@@ -6,6 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
+import { createFlowGenerator, flowFields, reachesMagpie, registerFlow, type FlowOptions } from "./lib/media-flow.ts";
 import { deferTools } from "./lib/tool-exposure.ts";
 
 // ============================================================================
@@ -15,6 +16,7 @@ import { deferTools } from "./lib/tool-exposure.ts";
 export const IMAGE_GENERATION_TIMEOUT_MS = 600_000;
 
 export const GenerateImageSchema = Type.Object({
+	...flowFields,
 	async: Type.Optional(Type.Boolean({
 		description: "Defaults to true: return a job ID immediately and deliver completion/failure to the Agent automatically. Use false to wait for the final result (e.g. dependent image-to-video calls or one-shot scripts). Do not poll or resubmit a started job.",
 	})),
@@ -95,6 +97,7 @@ export const ImageJobStatusSchema = Type.Object({
 });
 
 export const GenerateVideoSchema = Type.Object({
+	...flowFields,
 	prompt: Type.String({
 		description: "Motion and scene prompt describing dynamic movements, camera transformations, and cinematic changes.",
 	}),
@@ -191,7 +194,9 @@ export function resolveAspectAndSize(w?: number, h?: number, fallbackW = 1024, f
 // ============================================================================
 
 export interface MediaToolConfig {
-	primaryModel: string;
+	backend?: "http" | "mcp";
+	mcp?: FlowOptions;
+	primaryModel?: string;
 	/** Image endpoint family. Defaults to images; chat requires explicit opt-in. */
 	apiMode?: "images" | "chat";
 	/** Fail before async submission if the optional bg_wait bridge is unavailable. */
@@ -217,7 +222,8 @@ export interface MediaToolConfig {
 }
 
 export interface MediaGenConfigFile {
-	provider: string;
+	provider?: string;
+	mcp?: FlowOptions;
 	image?: MediaToolConfig;
 	video?: MediaToolConfig;
 }
@@ -342,8 +348,7 @@ export function resolveProviderFromModelsJson(providerName: string): ResolvedPro
 /**
  * Resolves the complete media-gen context without any hardcoded fallback models or environment hacks.
  */
-export function getMediaGenContext(cwd: string = process.cwd()): ResolvedMediaGenContext {
-	const loaded = loadMediaGenConfigFile(cwd);
+export function getMediaGenContext(cwd: string = process.cwd(), loaded = loadMediaGenConfigFile(cwd)): ResolvedMediaGenContext {
 	if (!loaded) {
 		const expectedPath = join(agentDir(), "media-gen.json");
 		throw new Error(
@@ -1182,7 +1187,13 @@ async function loadBackgroundWorkRegistration(): Promise<(provider: ImageBackgro
 }
 
 export default function mediaGenExtension(pi: ExtensionAPI): void {
-	deferTools(pi, ["generate_image", "generate_video", "image_job_status"]);
+	deferTools(pi, ["generate_image", "generate_video", "image_job_status", "media_usage", "media_models"]);
+	const flow = createFlowGenerator();
+	registerFlow(pi, (cwd, kind) => {
+		const config = loadMediaGenConfigFile(cwd)?.config;
+		if (kind) return { ...config?.mcp, ...config?.[kind]?.mcp };
+		return config?.mcp ?? config?.image?.mcp ?? config?.video?.mcp ?? {};
+	}, agentDir, resolveEnvValue, flow);
 	// Retain final results for read-only queries within this session/branch only.
 	const imageJobs = new Map<string, ImageJob>();
 	const providerName = `media-gen-${randomUUID()}`;
@@ -1251,8 +1262,9 @@ export default function mediaGenExtension(pi: ExtensionAPI): void {
 		name: "generate_image",
 		label: "Generate Image",
 		description:
-			"Generate or edit an image. By default starts a background job and returns its ID immediately, not an image path. Completion or failure is delivered automatically to the Agent; use image_job_status for an on-demand status/result lookup, not busy-polling or resubmission. Use async:false to wait for the final result. Uses a 10-minute total deadline, automatic aspect ratio and configured fallback models.",
+			"Generate or edit an image. GFlow MCP waits for confirmation and returns server paths synchronously; use MCP-visible paths or asset IDs. HTTP by default starts a background job and returns its ID immediately, not an image path. Completion or failure is delivered automatically to the Agent; use image_job_status for an on-demand status/result lookup, not busy-polling or resubmission. Use async:false to wait for the final result. Uses a 10-minute total deadline, automatic aspect ratio and configured fallback models.",
 		parameters: GenerateImageSchema,
+		reachesTools: reachesMagpie,
 		exposure: "deferred",
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -1267,7 +1279,14 @@ export default function mediaGenExtension(pi: ExtensionAPI): void {
 
 			let context: ResolvedMediaGenContext | null = null;
 			try {
-				context = getMediaGenContext(ctx.cwd);
+				const loaded = loadMediaGenConfigFile(ctx.cwd);
+				const section = loaded?.config?.image;
+				if ((params.backend ?? section?.backend) === "mcp") {
+					const options = { ...loaded?.config.mcp, ...section?.mcp };
+					return flow.generate(ctx, _signal, "image", options, typedParams, normalizeImageInputs(typedParams.image),
+						resolveAspectAndSize(params.width, params.height, section?.defaultWidth ?? 1024, section?.defaultHeight ?? 1024).aspectRatio);
+				}
+				context = getMediaGenContext(ctx.cwd, loaded);
 			} catch (err: any) {
 				const report = formatMissingModelReport("image", null, err?.message || String(err));
 				ctx.ui?.notify?.("media-gen: Configuration missing or invalid", "warning");
@@ -1402,8 +1421,9 @@ export default function mediaGenExtension(pi: ExtensionAPI): void {
 		name: "generate_video",
 		label: "Generate Video",
 		description:
-			"Generate dynamic video clips from text descriptions (Text-to-Video) or animate a reference image / first frame (Image-to-Video). Automatically computes aspect ratio and handles configured fallback models.",
+			"Generate dynamic video clips from text descriptions (Text-to-Video) or animate a reference image / first frame (Image-to-Video). GFlow MCP uses server-visible first frames and returns server paths after confirmation. HTTP supports configured fallback models.",
 		parameters: GenerateVideoSchema,
+		reachesTools: reachesMagpie,
 		exposure: "deferred",
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -1418,7 +1438,14 @@ export default function mediaGenExtension(pi: ExtensionAPI): void {
 
 			let context: ResolvedMediaGenContext | null = null;
 			try {
-				context = getMediaGenContext(ctx.cwd);
+				const loaded = loadMediaGenConfigFile(ctx.cwd);
+				const section = loaded?.config?.video;
+				if ((params.backend ?? section?.backend) === "mcp") {
+					const options = { ...loaded?.config.mcp, ...section?.mcp };
+					return flow.generate(ctx, _signal, "video", options, typedParams, normalizeImageInputs(typedParams.image),
+						resolveAspectAndSize(params.width, params.height, section?.defaultWidth ?? 1280, section?.defaultHeight ?? 720).aspectRatio);
+				}
+				context = getMediaGenContext(ctx.cwd, loaded);
 			} catch (err: any) {
 				const report = formatMissingModelReport("video", null, err?.message || String(err));
 				ctx.ui?.notify?.("media-gen: Configuration missing or invalid", "warning");

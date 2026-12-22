@@ -66,6 +66,7 @@ function runtime(sessionFile = join(root, "session.jsonl"), sessionId = "session
 	};
 	const instance = { tools, handlers, messages, order, events, failDelivery: false };
 	mediaGenExtension({
+		registerCommand() {},
 		registerTool(tool) { tools.set(tool.name, tool); },
 		on(event, handler) { handlers.set(event, handler); },
 		events,
