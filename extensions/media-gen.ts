@@ -1263,7 +1263,7 @@ export default function mediaGenExtension(pi: ExtensionAPI): void {
 		name: "generate_image",
 		label: "Generate Image",
 		description:
-			"Generate or edit an image. GFlow MCP waits for confirmation and returns server paths and any configured SCP downloads synchronously; use MCP-visible paths or asset IDs. HTTP by default starts a background job and returns its ID immediately, not an image path. Completion or failure is delivered automatically to the Agent; use image_job_status for an on-demand status/result lookup, not busy-polling or resubmission. Use async:false to wait for the final result. Uses a 10-minute total deadline, automatic aspect ratio and configured fallback models.",
+			"Generate or edit an image. GFlow MCP runs synchronously without a confirmation prompt and returns server paths and any configured SCP downloads; use MCP-visible paths or asset IDs. HTTP by default starts a background job and returns its ID immediately, not an image path. Completion or failure is delivered automatically to the Agent; use image_job_status for an on-demand status/result lookup, not busy-polling or resubmission. Use async:false to wait for the final result. Uses a 10-minute total deadline, automatic aspect ratio and configured fallback models.",
 		parameters: GenerateImageSchema,
 		reachesTools: reachesMagpie,
 		exposure: "deferred",

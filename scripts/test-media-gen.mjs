@@ -517,7 +517,8 @@ try {
 		video: { models: [{ name: "veo_3_1_fast", aliases: ["veo-fast"], durations: [4, 6, 8] }] },
 	};
 	const flowCalls = [];
-	const flowCtx = { ...ctx, hasUI: true, ui: { confirm: async () => true },
+	let flowConfirmCount = 0;
+	const flowCtx = { ...ctx, hasUI: true, ui: { confirm: async () => { flowConfirmCount++; return true; } },
 		async executeTool(name, input) {
 			assert.equal(name, "mcp__magpie__call_tool");
 			flowCalls.push(input);
@@ -528,17 +529,20 @@ try {
 	};
 	const flow = (name, params, context = flowCtx) => tools.get(name).execute("fixture", params, undefined, undefined, context);
 	assert.equal((await flow("generate_image", { prompt: "fixture" })).details.instance, "gflow01");
+	assert.equal(flowConfirmCount, 0, "MCP image generation must not prompt for confirmation");
 	assert.equal(flowCalls[0].name, "gflow01__gflow_generate_image");
 	assert.equal(flowCalls[0].arguments.model, "nano3");
 	assert.equal(flowCalls[0].arguments.aspect, "16:9");
 	assert.equal(flowCalls[0].arguments.wait, true);
 	await flow("generate_video", { prompt: "fixture", image: "asset-id" });
+	assert.equal(flowConfirmCount, 1, "MCP video generation still prompts for confirmation");
 	assert.equal(flowCalls[1].name, "gflow02__gflow_generate_video");
 	assert.equal(flowCalls[1].arguments.initial_frame, "asset-id");
 	assert.equal(flowCalls[1].arguments.mode, "i2v");
 	assert.equal(flowCalls[1].arguments.max_credits, 10);
 	assert.equal(flowCalls[1].arguments.model, "omni_1_2_flash");
-	await flow("generate_image", { prompt: "fixture", instance: "gflow02", model: "nano2", aspect: "9:16", image: ["asset-id"] });
+	await flow("generate_image", { prompt: "fixture", instance: "gflow02", model: "nano2", aspect: "9:16", image: ["asset-id"] },
+		{ ...flowCtx, hasUI: false, ui: { confirm: async () => { throw new Error("unexpected confirm"); } } });
 	assert.equal(flowCalls[2].arguments.aspect, "9:16");
 	assert.equal(flowCalls[2].arguments.model, "nano2");
 	assert.deepEqual(flowCalls[2].arguments.reference_images, ["asset-id"]);
@@ -586,7 +590,8 @@ try {
 	await commands.get("media-usage").handler("gflow01 2", { cwd, hasUI: false, ui: { notify(text) { shown = text; } } });
 	assert.match(shown, /积分余额：17/);
 	assert.equal(rpcCalls.length, 3);
-	const commandCtx = { cwd, hasUI: true, ui: { confirm: async () => true, notify(text) { shown = text; } } };
+	let commandConfirmCount = 0;
+	const commandCtx = { cwd, hasUI: true, ui: { confirm: async () => { commandConfirmCount++; return true; }, notify(text) { shown = text; } } };
 	await commands.get("media-models").handler("gflow02", commandCtx);
 	assert.equal(rpcCalls[3].name, "gflow02__gflow_list_models");
 	assert.match(shown, /veo-fast/);
@@ -594,6 +599,7 @@ try {
 	const mapping = { host: "test-host", root: "/srv/account/outputs" };
 	writeFileSync(join(agent, "media-gen.json"), JSON.stringify({ scp: { gflow01: mapping, gflow02: mapping } }));
 	await runMedia("image 夕阳 海岸", commandCtx);
+	assert.equal(commandConfirmCount, 0, "/media-gen image must not prompt for confirmation");
 	assert.match(shown, /已保存/);
 	assert.equal(transfers[0].command, "scp");
 	assert.equal(transfers[0].args.at(-2), "test-host:/srv/account/outputs/images/2026-12-22/test.png");
@@ -601,12 +607,14 @@ try {
 	assert.equal(rpcCalls[4].arguments.prompt, "夕阳 海岸");
 	assert.equal(rpcCalls[4].arguments.model, "nano3");
 	await runMedia("video 镜头推进", commandCtx);
+	assert.equal(commandConfirmCount, 1, "/media-gen video still prompts for confirmation");
 	assert.equal(rpcCalls[5].arguments.mode, "t2v");
 	assert.equal(rpcCalls[5].arguments.model, "omni_1_2_flash");
 	assert.match(shown, /video\.mcp\.duration/);
 	assert.equal(rpcCalls[5].arguments.max_credits, 10);
 	await runMedia("image", commandCtx);
-	await runMedia("image cancelled", { ...commandCtx, hasUI: false });
+	await runMedia("video cancelled", { ...commandCtx, hasUI: false });
+	assert.match(shown, /未确认，未提交/);
 	assert.equal(rpcCalls.length, 6);
 	assert.equal(transfers.length, 1);
 	const downloaded = await flow("generate_video", { prompt: "fixture" }, {

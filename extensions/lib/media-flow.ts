@@ -14,7 +14,7 @@ const gateway = "mcp__magpie__call_tool";
 export const reachesMagpie = () => [gateway];
 const instanceSchema = Type.String({ pattern: "^gflow[0-9]+$", description: "Configured GFlow instance, e.g. gflow01." });
 export const flowFields = {
-	backend: Type.Optional(Type.Union([Type.Literal("mcp"), Type.Literal("http")], { description: "Override configured backend. mcp uses Magpie GFlow; requires confirmation." })),
+	backend: Type.Optional(Type.Union([Type.Literal("mcp"), Type.Literal("http")], { description: "Override configured backend. mcp uses Magpie GFlow (video generation requires confirmation)." })),
 	instance: Type.Optional(instanceSchema),
 	model: Type.Optional(Type.String({ minLength: 1, description: "MCP only: override the configured GFlow model." })),
 	aspect: Type.Optional(Type.String({ pattern: "^[1-9][0-9]*:[1-9][0-9]*$", description: "MCP only: aspect ratio, e.g. 16:9." })),
@@ -80,13 +80,15 @@ export function createFlowGenerator(pi: ExtensionAPI, dir: () => string, outputP
 			...(video ? { mode: images.length ? "i2v" : "t2v", initial_frame: images[0], duration: options.duration, max_credits: options.maxCredits }
 				: { provider: "flow", reference_images: images.length ? images : undefined }),
 		};
-		const summary = [id, args.profile, args.model ?? "默认模型", "× " + count, args.aspect ?? "默认比例", args.resolution ?? "默认分辨率"].map(label).join(" · ");
 		if (video && [options.duration, options.maxCredits].some(n => n !== undefined && (!Number.isInteger(n) || n < 0))) throw new Error("Invalid GFlow duration or maxCredits.");
 		const source = downloadSource(dir(), id);
-		const transfer = source ? `\n生成后通过 SCP 从 ${source.host} 下载到本机。` : "";
-		const cap = video ? `\n时长：${options.duration ?? "默认"} · 积分上限：${options.maxCredits ?? "未设置"}` : "";
-		if (!ctx.hasUI || !await ctx.ui.confirm(`GFlow ${video ? "视频" : "图片"}生成`, `${summary}${cap}${transfer}\n将向 Magpie 发送提示词和 ${images.length} 个参考路径，可能扣费。确认提交？`, { signal })) {
-			throw new ApprovalDeclined("GFlow generation requires interactive confirmation. Not submitted.");
+		if (video) {
+			const summary = [id, args.profile, args.model ?? "默认模型", "× " + count, args.aspect ?? "默认比例", args.resolution ?? "默认分辨率"].map(label).join(" · ");
+			const transfer = source ? `\n生成后通过 SCP 从 ${source.host} 下载到本机。` : "";
+			const cap = `\n时长：${options.duration ?? "默认"} · 积分上限：${options.maxCredits ?? "未设置"}`;
+			if (!ctx.hasUI || !await ctx.ui.confirm("GFlow 视频生成", `${summary}${cap}${transfer}\n将向 Magpie 发送提示词和 ${images.length} 个参考路径，可能扣费。确认提交？`, { signal })) {
+				throw new ApprovalDeclined("GFlow video generation requires interactive confirmation. Not submitted.");
+			}
 		}
 		signal?.throwIfAborted();
 		return { id, source, input: request(id, `generate_${kind}`, args) };
